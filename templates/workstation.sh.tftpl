@@ -1,0 +1,88 @@
+#!/bin/bash
+set -euo pipefail
+exec > >(tee -a /var/log/claude-provisioning.log /dev/console) 2>&1
+trap 'printf "\nWORKSTATION_PROVISION_FAILED line=%s\n" "$LINENO"' ERR
+
+user=claude
+base=/home/claude
+if ! id "$user" >/dev/null 2>&1; then
+  useradd --create-home --shell /bin/bash "$user"
+fi
+
+device=/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${volume_id}
+for attempt in $(seq 1 120); do
+  if [ -b "$device" ]; then break; fi
+  sleep 2
+done
+test -b "$device"
+format=$(blkid -s TYPE -o value "$device" || true)
+case "$format" in
+  '') mkfs.ext4 -q "$device" ;;
+  ext4) ;;
+  *) printf 'Unexpected filesystem %s\n' "$format"; exit 1 ;;
+esac
+uuid=$(blkid -s UUID -o value "$device")
+install -d -o root -g root -m 0755 /srv/claude
+if ! grep -qF "UUID=$uuid " /etc/fstab; then
+  printf 'UUID=%s /srv/claude ext4 defaults,nofail 0 2\n' "$uuid" >> /etc/fstab
+fi
+mountpoint -q /srv/claude || mount /srv/claude
+test -d /srv/claude/workspace || install -d -o "$user" -g "$user" -m 0700 /srv/claude/workspace
+test -d /srv/claude/.claude || install -d -o "$user" -g "$user" -m 0700 /srv/claude/.claude
+ln -sfn /srv/claude/workspace "$base/workspace"
+ln -sfn /srv/claude/.claude "$base/.claude"
+install -d -o "$user" -g "$user" -m 0700 "$base/.ssh"
+printf '%s' '${public_key}' | base64 -d > "$base/.ssh/authorized_keys"
+printf '\n' >> "$base/.ssh/authorized_keys"
+chown "$user:$user" "$base/.ssh/authorized_keys"
+chmod 0600 "$base/.ssh/authorized_keys"
+
+install -d -m 0755 /etc/claude-code
+printf '%s' '${settings}' | base64 -d > /etc/claude-code/managed-settings.json
+chmod 0644 /etc/claude-code/managed-settings.json
+printf 'export AWS_REGION=%s\n' '${region}' > /etc/profile.d/claude-aws.sh
+printf 'AllowUsers claude\n' > /etc/ssh/sshd_config.d/01-workstation-user.conf
+install -d -m 0755 /run/sshd
+/usr/sbin/sshd -t
+systemctl reload-or-restart ssh.service
+printf 'WORKSTATION_READY cli=%s\n' "$(claude --version)"
+
+if [ '${smoke_test}' != 'yes' ]; then exit 0; fi
+set +e
+endpoint="bedrock-runtime.${region}.amazonaws.com"
+resolved=$(getent ahostsv4 "$endpoint" | awk 'NR == 1 { print $1 }')
+if [ -n "$resolved" ] && python3 -c 'import ipaddress, sys; sys.exit(ipaddress.ip_address(sys.argv[1]) not in ipaddress.ip_network(sys.argv[2]))' "$resolved" '${vpc_cidr}'; then
+  printf 'SMOKE_BEDROCK_PRIVATE_DNS=PASS\n'
+else
+  printf 'SMOKE_BEDROCK_PRIVATE_DNS=FAIL\n'
+fi
+
+if getent ahostsv4 example.com >/dev/null; then
+  printf 'SMOKE_UNAPPROVED_DNS=FAIL\n'
+else
+  printf 'SMOKE_UNAPPROVED_DNS=BLOCKED\n'
+fi
+if curl -fsS --connect-timeout 4 --max-time 6 https://1.1.1.1/ -o /dev/null; then
+  printf 'SMOKE_PUBLIC_HTTPS=FAIL\n'
+else
+  printf 'SMOKE_PUBLIC_HTTPS=BLOCKED\n'
+fi
+
+if timeout 35 runuser -u "$user" -- env HOME="$base" AWS_MAX_ATTEMPTS=2 AWS_REGION='${region}' \
+  aws bedrock-runtime converse --model-id '${model}' \
+  --messages '[{"role":"user","content":[{"text":"Reply with OK only."}]}]' \
+  --inference-config '{"maxTokens":8}' --no-cli-pager --cli-connect-timeout 5 --cli-read-timeout 12 \
+  >/run/claude-bedrock-check.json; then
+  printf 'SMOKE_BEDROCK_INFERENCE=PASS\n'
+  if timeout 75 runuser -u "$user" -- env HOME="$base" AWS_REGION='${region}' \
+    claude -p 'Reply with OK only. Do not use tools.' --model '${model}' --max-turns 1 --output-format json \
+    >/run/claude-code-check.json; then
+    printf 'SMOKE_CLAUDE_CODE=PASS\n'
+  else
+    printf 'SMOKE_CLAUDE_CODE=FAIL\n'
+  fi
+else
+  printf 'SMOKE_BEDROCK_INFERENCE=FAIL\n'
+fi
+rm -f /run/claude-bedrock-check.json /run/claude-code-check.json
+printf 'WORKSTATION_SMOKE_COMPLETE\n'
