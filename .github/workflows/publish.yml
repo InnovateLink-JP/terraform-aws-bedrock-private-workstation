@@ -1,0 +1,47 @@
+name: publish
+
+# Mirrors master and release tags from the private development repository (<name>-dev) to the public one (<name>).
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency: publish
+
+jobs:
+  publish:
+    if: endsWith(github.repository, '-dev')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Push the ref to the public repository
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PUBLIC_DEPLOY_KEY: ${{ secrets.PUBLIC_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          install -d -m 0700 ~/.ssh
+          printf '%s\n' "$PUBLIC_DEPLOY_KEY" > ~/.ssh/id_ed25519
+          chmod 0600 ~/.ssh/id_ed25519
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > ~/.ssh/known_hosts
+          auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          git init -q source
+          fetch() {
+            git -C source -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch -q "https://github.com/$GITHUB_REPOSITORY.git" "$1"
+          }
+          fetch "+$GITHUB_REF:refs/publish/ref"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            fetch "+refs/heads/master:refs/publish/master"
+            if ! git -C source merge-base --is-ancestor "refs/publish/ref^{commit}" refs/publish/master; then
+              echo "::error::$GITHUB_REF does not point to a commit on master"
+              exit 1
+            fi
+          fi
+          exposed=$(git -C source log --format='%ae%n%ce' "refs/publish/ref^{commit}" | { grep -Evx '.*@users\.noreply\.github\.com|noreply@github\.com' || true; } | sort -u | wc -l)
+          if [[ "$exposed" != 0 ]]; then
+            echo "::error::$GITHUB_REF contains commits whose author or committer email is not a GitHub noreply address"
+            exit 1
+          fi
+          git -C source push "git@github.com:${GITHUB_REPOSITORY%-dev}.git" "refs/publish/ref:$GITHUB_REF"
